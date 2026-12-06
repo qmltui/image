@@ -1,0 +1,50 @@
+@PACKAGE_INIT@
+
+# Capture prefix paths before any find_dependency() call below: PACKAGE_PREFIX_DIR
+# is a plain variable overwritten by nested package config files.
+set(QmlTuiImage_QML_IMPORT_PATH "@PACKAGE_QMLTUI_INSTALL_QMLDIR@")
+set(QmlTuiImage_DOC_DIR "@PACKAGE_QMLTUI_IMAGE_INSTALL_DOCDIR@")
+set(QmlTuiImage_LICENSE_FILES)
+foreach(_qmltui_image_license_file
+        "${QmlTuiImage_DOC_DIR}/LICENSE.md"
+        "${QmlTuiImage_DOC_DIR}/BSD-3-Clause.txt")
+    if(EXISTS "${_qmltui_image_license_file}")
+        list(APPEND QmlTuiImage_LICENSE_FILES "${_qmltui_image_license_file}")
+    endif()
+endforeach()
+unset(_qmltui_image_license_file)
+
+set(_qmltui_image_import_paths $CACHE{QML_IMPORT_PATH} ${QML_IMPORT_PATH})
+list(REMOVE_DUPLICATES _qmltui_image_import_paths)
+if(NOT "${QmlTuiImage_QML_IMPORT_PATH}" IN_LIST _qmltui_image_import_paths)
+    list(APPEND _qmltui_image_import_paths "${QmlTuiImage_QML_IMPORT_PATH}")
+    set(QML_IMPORT_PATH "${_qmltui_image_import_paths}" CACHE STRING
+        "QML import paths for Qt Creator and QML tooling" FORCE)
+endif()
+unset(_qmltui_image_import_paths)
+if(NOT "${QmlTuiImage_QML_IMPORT_PATH}" IN_LIST QT_QML_IMPORT_PATH)
+    list(APPEND QT_QML_IMPORT_PATH "${QmlTuiImage_QML_IMPORT_PATH}")
+endif()
+
+include(CMakeFindDependencyMacro)
+set(_qmltui_image_qt_components Core Qml Gui)
+if(@_image_is_static@)
+    list(APPEND _qmltui_image_qt_components Network)
+endif()
+find_dependency(Qt6 6.8 COMPONENTS ${_qmltui_image_qt_components})
+unset(_qmltui_image_qt_components)
+find_dependency(QmlTui 0.6 COMPONENTS Core)
+
+if(NOT TARGET QmlTui::Image)
+    include("${CMAKE_CURRENT_LIST_DIR}/QmlTuiImageTargets.cmake")
+endif()
+
+# Unnamespaced aliases referenced by installed qmldir files and qt_add_qml_module.
+if(TARGET QmlTui::Image AND NOT TARGET QmlTuiImage)
+    add_library(QmlTuiImage ALIAS QmlTui::Image)
+endif()
+if(TARGET QmlTui::ImagePlugin AND NOT TARGET QmlTuiImageplugin)
+    add_library(QmlTuiImageplugin ALIAS QmlTui::ImagePlugin)
+endif()
+
+check_required_components(QmlTuiImage)
