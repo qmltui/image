@@ -1,7 +1,11 @@
 #include <QmlTui/Image/TerminalGraphics.h>
 #include <QmlTui/Core/Primitives/UnicodeText.h>
 
+#include <QHash>
+#include <algorithm>
 #include <atomic>
+#include <cstdint>
+#include <utility>
 #include <vector>
 
 namespace qmltui::graphics {
@@ -151,53 +155,187 @@ QByteArray kittyDelete(quint32 imageId) {
 
 QByteArray sixelEncode(const QImage& source) {
     if (source.isNull()) return {};
-    // Quantise to at most 256 palette entries; sixel addresses colours by index.
-    QImage image = source.convertToFormat(QImage::Format_Indexed8, Qt::ThresholdDither);
-    const int w = image.width();
-    const int h = image.height();
+    const int w = source.width();
+    const int h = source.height();
     if (w <= 0 || h <= 0) return {};
-    const QList<QRgb> palette = image.colorTable();
+
+    const QImage argb = (source.format() == QImage::Format_ARGB32)
+                            ? source
+                            : source.convertToFormat(QImage::Format_ARGB32);
+
+    // Collect exact opaque colours when the image fits within sixel's 256-entry
+    // palette (sprites, icons, flat composited backgrounds). Unlike
+    // Format_Indexed8, this preserves true alpha and avoids quantising flat UI
+    // backgrounds onto the coarse 6x6x6 colour cube.
+    std::vector<QRgb> palette;
+    palette.reserve(256);
+    QHash<QRgb, int> exactIndex;
+    exactIndex.reserve(256);
+    std::vector<int16_t> pixels(static_cast<size_t>(w) * static_cast<size_t>(h), -1);
+    std::vector<bool> used;
+    bool exactFit = true;
+
+    for (int y = 0; y < h && exactFit; ++y) {
+        const auto* line = reinterpret_cast<const QRgb*>(argb.constScanLine(y));
+        int16_t* dst = pixels.data() + static_cast<size_t>(y) * static_cast<size_t>(w);
+        for (int x = 0; x < w; ++x) {
+            const QRgb px = line[x];
+            if (qAlpha(px) < 128) continue; // transparent: leave -1
+            const QRgb rgb = px | 0xFF000000u;
+            const auto it = exactIndex.constFind(rgb);
+            if (it != exactIndex.constEnd()) {
+                dst[x] = static_cast<int16_t>(*it);
+            } else if (palette.size() < 256) {
+                const int idx = static_cast<int>(palette.size());
+                palette.push_back(rgb);
+                exactIndex.insert(rgb, idx);
+                dst[x] = static_cast<int16_t>(idx);
+            } else {
+                exactFit = false;
+                break;
+            }
+        }
+    }
+
+    if (exactFit) {
+        used.assign(palette.size(), true);
+    } else {
+        // High-colour picture (> 256 unique opaque colours): 6x6x6 RGB cube
+        // (216 entries) + 24 intermediate greys + up to 16 exact border colours
+        // so composited flat backgrounds stay seamless around photographs.
+        palette.clear();
+        palette.reserve(256);
+        constexpr int kCubeLevels[6] = {0, 51, 102, 153, 204, 255};
+        for (int r : kCubeLevels)
+            for (int g : kCubeLevels)
+                for (int b : kCubeLevels)
+                    palette.push_back(qRgb(r, g, b));
+
+        constexpr int kGrayStart = 216;
+        constexpr int kGrayLevels[24] = {10,  20,  31,  41,  61,  71,  82,  92,
+                                         112, 122, 133, 143, 163, 173, 184, 194,
+                                         214, 224, 235, 245, 15,  36,  128, 240};
+        for (int g : kGrayLevels)
+            palette.push_back(qRgb(g, g, g));
+
+        QHash<QRgb, int> borderCounts;
+        auto sampleBorder = [&](int x, int y) {
+            const QRgb px = reinterpret_cast<const QRgb*>(argb.constScanLine(y))[x];
+            if (qAlpha(px) >= 128) borderCounts[px | 0xFF000000u] += 1;
+        };
+        for (int x = 0; x < w; ++x) {
+            sampleBorder(x, 0);
+            if (h > 1) sampleBorder(x, h - 1);
+        }
+        for (int y = 1; y + 1 < h; ++y) {
+            sampleBorder(0, y);
+            if (w > 1) sampleBorder(w - 1, y);
+        }
+        std::vector<std::pair<int, QRgb>> borderRanked;
+        borderRanked.reserve(static_cast<size_t>(borderCounts.size()));
+        for (auto it = borderCounts.cbegin(); it != borderCounts.cend(); ++it)
+            borderRanked.emplace_back(it.value(), it.key());
+        std::sort(borderRanked.begin(), borderRanked.end(),
+                  [](const auto& a, const auto& b) { return a.first > b.first; });
+
+        QHash<QRgb, int> exactBorder;
+        for (const auto& entry : borderRanked) {
+            if (palette.size() >= 256) break;
+            const QRgb rgb = entry.second;
+            const int ri = (qRed(rgb) * 5 + 127) / 255;
+            const int gi = (qGreen(rgb) * 5 + 127) / 255;
+            const int bi = (qBlue(rgb) * 5 + 127) / 255;
+            if (qRgb(kCubeLevels[ri], kCubeLevels[gi], kCubeLevels[bi]) == rgb) continue;
+            const int idx = static_cast<int>(palette.size());
+            palette.push_back(rgb);
+            exactBorder.insert(rgb, idx);
+        }
+
+        used.assign(palette.size(), false);
+        for (int y = 0; y < h; ++y) {
+            const auto* line = reinterpret_cast<const QRgb*>(argb.constScanLine(y));
+            int16_t* dst = pixels.data() + static_cast<size_t>(y) * static_cast<size_t>(w);
+            for (int x = 0; x < w; ++x) {
+                const QRgb px = line[x];
+                if (qAlpha(px) < 128) {
+                    dst[x] = -1;
+                    continue;
+                }
+                const QRgb rgb = px | 0xFF000000u;
+                int bestIdx = -1;
+                if (!exactBorder.isEmpty()) {
+                    const auto it = exactBorder.constFind(rgb);
+                    if (it != exactBorder.constEnd()) bestIdx = *it;
+                }
+                if (bestIdx < 0) {
+                    const int r = qRed(rgb);
+                    const int g = qGreen(rgb);
+                    const int b = qBlue(rgb);
+                    const int ri = (r * 5 + 127) / 255;
+                    const int gi = (g * 5 + 127) / 255;
+                    const int bi = (b * 5 + 127) / 255;
+                    bestIdx = ri * 36 + gi * 6 + bi;
+                    const int dr = r - kCubeLevels[ri];
+                    const int dg = g - kCubeLevels[gi];
+                    const int db = b - kCubeLevels[bi];
+                    int bestErr = dr * dr + dg * dg + db * db;
+                    // Check intermediate greys when the pixel is close to neutral.
+                    const int maxC = (std::max)({r, g, b});
+                    const int minC = (std::min)({r, g, b});
+                    if (maxC - minC <= 32) {
+                        for (int gi2 = 0; gi2 < 24; ++gi2) {
+                            const int lv = kGrayLevels[gi2];
+                            const int er = r - lv;
+                            const int eg = g - lv;
+                            const int eb = b - lv;
+                            const int err = er * er + eg * eg + eb * eb;
+                            if (err < bestErr) {
+                                bestErr = err;
+                                bestIdx = kGrayStart + gi2;
+                            }
+                        }
+                    }
+                }
+                dst[x] = static_cast<int16_t>(bestIdx);
+                used[static_cast<size_t>(bestIdx)] = true;
+            }
+        }
+    }
 
     QByteArray out;
     out.reserve(w * h / 4 + 1024);
     out += "\033P0;1q"; // DCS, P2=1: unset pixels stay transparent
     out += "\"1;1;" + QByteArray::number(w) + ';' + QByteArray::number(h); // raster attributes
 
-    // Palette definitions, colour components scaled to 0..100.
-    for (int i = 0; i < palette.size(); ++i) {
+    // Palette definitions, colour components scaled to 0..100 (only indices used).
+    for (size_t i = 0; i < palette.size(); ++i) {
+        if (!used[i]) continue;
         const QRgb c = palette[i];
-        if (qAlpha(c) < 128) continue; // transparent index: never emitted
-        out += '#' + QByteArray::number(i) + ";2;" +
+        out += '#' + QByteArray::number(static_cast<int>(i)) + ";2;" +
                QByteArray::number((qRed(c) * 100 + 127) / 255) + ';' +
                QByteArray::number((qGreen(c) * 100 + 127) / 255) + ';' +
                QByteArray::number((qBlue(c) * 100 + 127) / 255);
     }
 
-    // Which palette indices are opaque, so transparent pixels are skipped.
-    std::vector<bool> opaque(static_cast<size_t>(palette.size()), false);
-    for (int i = 0; i < palette.size(); ++i)
-        opaque[static_cast<size_t>(i)] = qAlpha(palette[i]) >= 128;
-
     std::vector<char> sixels(static_cast<size_t>(w));
-    std::vector<int> seenStamp(static_cast<size_t>(palette.size()), 0);
+    std::vector<int> seenStamp(palette.size(), 0);
     std::vector<int> bandColors;
-    bandColors.reserve(static_cast<size_t>(palette.size()));
+    bandColors.reserve(palette.size());
     int stamp = 0;
 
     for (int band = 0; band < h; band += 6) {
         const int rowsInBand = (std::min)(6, h - band);
-        const uchar* scanLines[6];
+        const int16_t* scanLines[6];
         for (int r = 0; r < rowsInBand; ++r)
-            scanLines[r] = image.constScanLine(band + r);
+            scanLines[r] = pixels.data() + static_cast<size_t>(band + r) * static_cast<size_t>(w);
         // Collect only the opaque palette indices actually present in this band.
         ++stamp;
         bandColors.clear();
         for (int r = 0; r < rowsInBand; ++r) {
-            const uchar* line = scanLines[r];
+            const int16_t* line = scanLines[r];
             for (int x = 0; x < w; ++x) {
                 const int idx = line[x];
-                if (idx < palette.size() && opaque[static_cast<size_t>(idx)] &&
-                    seenStamp[static_cast<size_t>(idx)] != stamp) {
+                if (idx >= 0 && seenStamp[static_cast<size_t>(idx)] != stamp) {
                     seenStamp[static_cast<size_t>(idx)] = stamp;
                     bandColors.push_back(idx);
                 }
@@ -233,7 +371,7 @@ QByteArray sixelEncode(const QImage& source) {
                 x += run;
             }
         }
-        out += '-'; // next band
+        if (band + 6 < h) out += '-'; // next band
     }
     out += "\033\\"; // ST
     return out;

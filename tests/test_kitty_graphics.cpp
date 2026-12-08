@@ -667,6 +667,140 @@ private slots:
         QVERIFY(halfBlock);
     }
 
+    void sixelEncodePreservesTransparencyAndExactColors() {
+        // Transparent RGBA(0,0,0,0) must not turn into opaque black (#0;2;0;0;0).
+        QImage transparent(8, 12, QImage::Format_ARGB32);
+        transparent.fill(qRgba(0, 0, 0, 0));
+        const QByteArray emptySixel = graphics::sixelEncode(transparent);
+        QVERIFY(emptySixel.startsWith("\033P0;1q\"1;1;8;12"));
+        QVERIFY(emptySixel.endsWith("\033\\"));
+        QVERIFY(!emptySixel.contains('#'));
+
+        // Sprite with transparent background and exact #66ccff square.
+        QImage sprite(8, 12, QImage::Format_ARGB32);
+        sprite.fill(qRgba(0, 0, 0, 0));
+        for (int y = 2; y < 8; ++y)
+            for (int x = 2; x < 6; ++x)
+                sprite.setPixel(x, y, qRgba(0x66, 0xcc, 0xff, 0xff));
+        const QByteArray spriteSixel = graphics::sixelEncode(sprite);
+        QVERIFY(spriteSixel.contains("#0;2;40;80;100"));
+        QVERIFY(!spriteSixel.contains(";2;0;0;0"));
+
+        // Exact palette path preserves #161b22 without 6x6x6 cube quantisation.
+        QImage composited(8, 12, QImage::Format_ARGB32);
+        composited.fill(qRgb(0x16, 0x1b, 0x22));
+        composited.setPixel(3, 3, qRgb(0x66, 0xcc, 0xff));
+        const QByteArray compSixel = graphics::sixelEncode(composited);
+        QVERIFY(compSixel.contains(";2;9;11;13"));
+        QVERIFY(compSixel.contains(";2;40;80;100"));
+        QVERIFY(!compSixel.contains(";2;0;0;0"));
+
+        // High-colour image (> 256 unique colours) with a #161b22 border and
+        // transparent corner keeps both transparency and the exact border colour.
+        QImage photo(32, 32, QImage::Format_ARGB32);
+        photo.fill(qRgb(0x16, 0x1b, 0x22));
+        for (int y = 2; y < 30; ++y)
+            for (int x = 2; x < 30; ++x)
+                photo.setPixel(x, y, qRgb(x * 8, y * 8, ((x + y) * 4) & 0xFF));
+        photo.setPixel(0, 0, qRgba(0, 0, 0, 0));
+        const QByteArray photoSixel = graphics::sixelEncode(photo);
+        QVERIFY(photoSixel.contains(";2;9;11;13"));
+        QVERIFY(photoSixel.endsWith("\033\\"));
+    }
+
+    void sixelCompositesTransparentSpriteOverBackgroundAndStaysInBounds() {
+        QQmlEngine qml;
+        QQmlComponent component(&qml);
+        component.setData(R"(
+import QtQml
+import QmlTui
+import QmlTui.Image
+Terminal {
+    Rectangle {
+        objectName: "backdrop"
+        x: 0; y: 0; width: 12; height: 5
+        color: "#161b22"
+        Image {
+            objectName: "img"
+            x: 2; y: 1; width: 8; height: 3
+            fillMode: Image.Stretch
+            renderMode: Image.Auto
+        }
+    }
+}
+)",
+                          QUrl());
+        std::unique_ptr<QObject> holder(component.create());
+        QVERIFY2(holder, qPrintable(component.errorString()));
+        auto* terminal = qobject_cast<Terminal*>(holder.get());
+        QVERIFY(terminal);
+        TerminalCapabilities caps = sixelCaps();
+        caps.cellPixelSize = QSize(8, 15); // Konsole cell metrics
+        terminal->setCapabilities(caps);
+        auto* backdrop = terminal->findChild<Item*>("backdrop");
+        auto* img = terminal->findChild<Image*>("img");
+        QVERIFY(backdrop && img);
+
+        // Transparent sprite with a #66ccff centre square.
+        QImage sprite(16, 16, QImage::Format_ARGB32);
+        sprite.fill(qRgba(0, 0, 0, 0));
+        for (int y = 4; y < 12; ++y)
+            for (int x = 4; x < 12; ++x)
+                sprite.setPixel(x, y, qRgba(0x66, 0xcc, 0xff, 0xff));
+        img->setImage(sprite);
+        QTRY_VERIFY(backend->output().find("\033P0;1q") != std::string::npos);
+
+        const std::string& out = backend->output();
+        // 8 cols * 8 px = 64; 3 rows * 15 px = 45 (not touching viewport bottom).
+        const auto save = out.find("\033[0m\0337");
+        const auto dcs = out.find("\033P0;1q\"1;1;64;45");
+        const auto st = out.find("\033\\", dcs);
+        const auto restore = out.rfind("\0338");
+        QVERIFY(save != std::string::npos);
+        QVERIFY(dcs != std::string::npos);
+        QVERIFY(st != std::string::npos);
+        QVERIFY(save < dcs && dcs < st && st < restore);
+        // Fully opaque composited frame skips pre-sixel blanking (no frame-to-frame blink).
+        QCOMPARE(out.substr(save, dcs - save).find(std::string(8, ' ')), std::string::npos);
+        // Transparent sprite pixels composite onto #161b22 (9;11;13), never opaque black.
+        QVERIFY(out.find(";2;9;11;13") != std::string::npos);
+        QVERIFY(out.find(";2;40;80;100") != std::string::npos);
+        QVERIFY(out.find(";2;0;0;0") == std::string::npos);
+        // Post-sixel edge restore repairs the right column (x=10 -> col 11) and bottom
+        // row (y=4 -> row 5) with the #161b22 backdrop before cursor restore.
+        const std::string tail = out.substr(st + 2, restore - (st + 2));
+        QVERIFY(tail.find("\033[2;11H") != std::string::npos);
+        QVERIFY(tail.find("\033[5;3H") != std::string::npos);
+        QVERIFY(tail.find("48;2;22;27;34m") != std::string::npos);
+        QVERIFY(tail.size() >= 4 && tail.compare(tail.size() - 4, 4, "\033[0m") == 0);
+
+        // Changing the underlying Rectangle color re-composites and re-emits the sixel.
+        backend->clearOutput();
+        const auto before = terminal->frameSequence();
+        QVERIFY(
+            backdrop->setProperty("color", QVariant::fromValue(Color(QStringLiteral("#203040")))));
+        QTRY_VERIFY(terminal->frameSequence() > before);
+        QVERIFY(backend->output().find(";2;13;19;25") != std::string::npos);
+        QVERIFY(backend->output().find("48;2;32;48;64m") != std::string::npos);
+    }
+
+    void sixelEncodeOmitsTrailingBandNewline() {
+        // Sixel '-' moves the active graphics row down by 6 px. Emitting one
+        // after the final band advances the cursor onto the cell row below the
+        // image (triggering a scroll on bottom-edge placements).
+        for (const auto& [height, expectedNewlines] :
+             {std::pair{1, 0}, std::pair{6, 0}, std::pair{7, 1}, std::pair{20, 3},
+              std::pair{60, 9}}) {
+            QImage img(4, height, QImage::Format_ARGB32);
+            img.fill(Qt::red);
+            const QByteArray encoded = graphics::sixelEncode(img);
+            QVERIFY(encoded.startsWith("\033P0;1q\"1;1;4;" + QByteArray::number(height)));
+            QVERIFY(encoded.endsWith("\033\\"));
+            QVERIFY(!encoded.endsWith("-\033\\"));
+            QCOMPARE(encoded.count('-'), expectedNewlines);
+        }
+    }
+
     void sixelEmittedAfterCellsOnlyWhenChanged() {
         QQmlEngine qml;
         std::unique_ptr<QObject> holder;
@@ -687,9 +821,9 @@ private slots:
         QVERIFY(save != std::string::npos);
         QVERIFY(save < dcs);
         QVERIFY(dcs < restore);
-        // The image rectangle is cleared with blanks before the sixel, so
-        // frames do not accumulate under each other (sixel leaves unset pixels).
-        QVERIFY(out.find(std::string(6, ' '), save) < dcs); // Image is 6 cells wide
+        // An opaque image overwrites every pixel in place without pre-blanking
+        // spaces, avoiding intermediate flicker between animated frames.
+        QCOMPARE(out.find(std::string(6, ' '), save), std::string::npos);
         // The sixel lands inside the synchronized-output bracket, after cells.
         QVERIFY(out.find("\033[?2026h") < dcs);
         QVERIFY(dcs < out.rfind("\033[?2026l"));
@@ -705,6 +839,20 @@ private slots:
         backend->clearOutput();
         img->setSource(QUrl::fromLocalFile(bluePng));
         QTRY_VERIFY(backend->output().find("\033P0;1q") != std::string::npos);
+
+        // A transparent image over an unknown default background still blanks
+        // the placement before the sixel so unset pixels do not accumulate.
+        backend->clearOutput();
+        QImage sparse(8, 8, QImage::Format_ARGB32);
+        sparse.fill(qRgba(0, 0, 0, 0));
+        sparse.setPixel(2, 2, qRgba(255, 0, 0, 255));
+        img->setImage(sparse);
+        QTRY_VERIFY(backend->output().find("\033P0;1q") != std::string::npos);
+        const std::string& sparseOut = backend->output();
+        const auto sparseSave = sparseOut.find("\0337\033[");
+        const auto sparseDcs = sparseOut.find("\033P0;1q");
+        QVERIFY(sparseSave != std::string::npos && sparseDcs != std::string::npos);
+        QVERIFY(sparseOut.find(std::string(6, ' '), sparseSave) < sparseDcs);
     }
 
     void autoPicksSixelWhenOnlySixel() {
@@ -766,9 +914,12 @@ Terminal {
         QVERIFY(backend->output().find("\033P0;1q") == std::string::npos);
         commitMode(Image::RenderMode::Auto);
         QVERIFY(backend->output().find("\033P0;1q") != std::string::npos);
-        // Letterbox columns outside the centered 8x4 placement keep the Rectangle background.
+        // Letterbox columns and reserved placement cells both keep the Rectangle
+        // background (no default-background flash); previous ASCII glyphs are cleared.
         QCOMPARE(engine->currentFrame()->cellAt(0, 0).bgColor, 0xFF161B22u);
-        QCOMPARE(engine->currentFrame()->cellAt(2, 0).bgColor, 0x00000000u);
+        QCOMPARE(engine->currentFrame()->cellAt(2, 0).bgColor, 0xFF161B22u);
+        QCOMPARE(engine->currentFrame()->cellAt(2, 0).character().toByteArray(), QByteArray(" "));
+        QCOMPARE(engine->currentFrame()->cellAt(2, 0).fgColor, 0x00000000u);
 
         // Second cycle: leaving Auto erases the sixel before painting Braille,
         // and returning to Auto re-emits the sixel even though source, size,

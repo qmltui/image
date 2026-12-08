@@ -230,11 +230,13 @@ private:
     mutable QSize m_lastKittyCells;
 
     // Sixel cache keys: re-emit when source key, placement, pixel size,
-    // filtering, viewport, frame continuity, or output session changes.
+    // background behind the image, filtering, viewport, frame continuity, or
+    // output session changes.
     mutable qint64 m_lastSixelKey = 0;
     mutable QSize m_lastSixelPixels;
     mutable QSize m_lastSixelViewport;
     mutable quint64 m_lastSixelSession = 0;
+    mutable quint64 m_lastSixelBgHash = 0;
     mutable quint64 m_lastSixelFrame = 0;
     mutable QRect m_lastSixelRect;
     mutable QPointer<Terminal> m_sixelTerminal;

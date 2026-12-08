@@ -18,6 +18,7 @@
 #include <QPainter>
 #include <QQmlInfo>
 #include <cmath>
+#include <vector>
 
 namespace qmltui {
 
@@ -74,6 +75,108 @@ static void appendSixelBlankRect(QByteArray& out, const QRect& rect) {
     }
 }
 
+static bool isDefaultBlankCell(const Cell& cell) {
+    const bool defaultBg = cell.bgColor == 0u || Color::isTransparent(cell.bgColor);
+    if (cell.continuation || !defaultBg || cell.attributes != TextAttribute::None ||
+        cell.linkId != 0)
+        return false;
+    const QByteArrayView glyph = cell.character();
+    return glyph.isEmpty() || glyph == " ";
+}
+
+static void appendSgrColor(QByteArray& out, uint32_t color, bool bg, ColorDepth depth) {
+    if (depth == ColorDepth::Mono) return;
+    if (color == 0u || Color::isTransparent(color)) {
+        out += bg ? ";49" : ";39";
+        return;
+    }
+    if (Color::isAnsiIndex(color)) {
+        const int idx = Color::ansiIndex(color);
+        const int code = (idx < 8) ? ((bg ? 40 : 30) + idx) : ((bg ? 100 : 90) + (idx - 8));
+        out += ';' + QByteArray::number(code);
+        return;
+    }
+    if (depth == ColorDepth::TrueColor) {
+        out += (bg ? ";48;2;" : ";38;2;") + QByteArray::number(qRed(color)) + ';' +
+               QByteArray::number(qGreen(color)) + ';' + QByteArray::number(qBlue(color));
+        return;
+    }
+    if (depth == ColorDepth::Indexed256) {
+        out += (bg ? ";48;5;" : ";38;5;") + QByteArray::number(Color::toIndexed256(color));
+        return;
+    }
+    const uint8_t idx = Color::toBasic16(color);
+    const int code = (idx < 8) ? ((bg ? 40 : 30) + idx) : ((bg ? 100 : 90) + (idx - 8));
+    out += ';' + QByteArray::number(code);
+}
+
+// Re-paints the 1-cell border immediately to the right (originX + cols) and
+// below (originY + rows) a sixel placement from `buffer`. Some terminals (such
+// as Konsole) clear one extra column and row to the terminal default when
+// placing a sixel; restoring non-default cells here repairs surrounding
+// backgrounds and borders without touching any pixel inside the placement.
+static void appendSixelEdgeRestore(QByteArray& out, const TextGridBuffer& buffer,
+                                   const QRect& placementRect, ColorDepth depth) {
+    bool styleValid = false;
+    uint32_t activeFg = 0u;
+    uint32_t activeBg = 0u;
+    TextAttribute activeAttrs = TextAttribute::None;
+    int curX = -1;
+    int curY = -1;
+
+    auto emitCell = [&](int x, int y) {
+        const Cell* cell = buffer.tryCellAt(x, y);
+        if (!cell || cell->continuation || isDefaultBlankCell(*cell)) return;
+        if (curY != y || curX != x) {
+            out += "\033[" + QByteArray::number(y + 1) + ';' + QByteArray::number(x + 1) + 'H';
+            curX = x;
+            curY = y;
+        }
+        if (!styleValid || cell->fgColor != activeFg || cell->bgColor != activeBg ||
+            cell->attributes != activeAttrs) {
+            out += "\033[0";
+            const uint8_t attrs = static_cast<uint8_t>(cell->attributes);
+            if (attrs & static_cast<uint8_t>(TextAttribute::Bold)) out += ";1";
+            if (attrs & static_cast<uint8_t>(TextAttribute::Dim)) out += ";2";
+            if (attrs & static_cast<uint8_t>(TextAttribute::Italic)) out += ";3";
+            if (attrs & static_cast<uint8_t>(TextAttribute::Underline)) out += ";4";
+            if (attrs & static_cast<uint8_t>(TextAttribute::Blink)) out += ";5";
+            if (attrs & static_cast<uint8_t>(TextAttribute::Reversed)) out += ";7";
+            if (attrs & static_cast<uint8_t>(TextAttribute::Conceal)) out += ";8";
+            if (attrs & static_cast<uint8_t>(TextAttribute::Strikethrough)) out += ";9";
+            appendSgrColor(out, cell->fgColor, false, depth);
+            appendSgrColor(out, cell->bgColor, true, depth);
+            out += 'm';
+            activeFg = cell->fgColor;
+            activeBg = cell->bgColor;
+            activeAttrs = cell->attributes;
+            styleValid = true;
+        }
+        const QByteArrayView glyph = cell->character();
+        if (glyph.isEmpty())
+            out += ' ';
+        else
+            out.append(glyph.data(), static_cast<qsizetype>(glyph.size()));
+        curX += (std::max)(1, static_cast<int>(cell->displayWidth));
+    };
+
+    const int rightX = placementRect.right() + 1;
+    const int bottomY = placementRect.bottom() + 1;
+    if (rightX >= 0 && rightX < buffer.width()) {
+        const int topY = (std::max)(0, placementRect.top());
+        const int endY = (std::min)(buffer.height() - 1, placementRect.bottom());
+        for (int y = topY; y <= endY; ++y)
+            emitCell(rightX, y);
+    }
+    if (bottomY >= 0 && bottomY < buffer.height()) {
+        const int startX = (std::max)(0, placementRect.left());
+        const int endX = (std::min)(buffer.width() - 1, rightX);
+        for (int x = startX; x <= endX; ++x)
+            emitCell(x, bottomY);
+    }
+    if (styleValid) out += "\033[0m";
+}
+
 // Qt's QSvgPlugin queries QFontDatabase when rendering SVGs with <text>, font
 // attributes, or em/ex units, calling qFatal() when no QGuiApplication exists.
 static bool isSvgWithoutGuiApp(QIODevice* device, const QByteArray& declaredFormat) {
@@ -108,6 +211,17 @@ static uint32_t compositeOver(QRgb pixel, uint32_t behind) {
     };
     return qRgb(mix(qRed(pixel), qRed(behind)), mix(qGreen(pixel), qGreen(behind)),
                 mix(qBlue(pixel), qBlue(behind)));
+}
+
+// Sixel variant of compositeOver: when the background behind the image is
+// known, zero-alpha pixels emit that background colour instead of staying unset
+// so terminals that ignore Sixel P2=1 transparency (such as Konsole) do not
+// flood transparent sprites with solid black.
+static uint32_t compositeOverSixel(QRgb pixel, uint32_t behind) {
+    const int alpha = qAlpha(pixel);
+    if (alpha == 255) return pixel;
+    if (alpha == 0) return behind;
+    return compositeOver(pixel, behind);
 }
 
 // RGB of the background a cell holds, or 0 for the terminal default. ANSI
@@ -390,6 +504,7 @@ void Image::releaseSixelImage() {
     m_lastSixelPixels = QSize();
     m_lastSixelViewport = QSize();
     m_lastSixelSession = 0;
+    m_lastSixelBgHash = 0;
     m_lastSixelFrame = 0;
     m_lastSixelSmooth = false;
     m_hasLastSixelFrame = false;
@@ -399,11 +514,13 @@ void Image::releaseSixelImage() {
     if (root) {
         // Sixels persist outside the cell buffer. Erase before the next cell
         // diff so underlying content can be painted back over these blanks.
+        // Invalidate one extra column/row on the right and bottom as well, in
+        // case the terminal's sixel placement touched adjacent cells.
         QByteArray clear = "\033[0m\0337";
         appendSixelBlankRect(clear, m_lastSixelRect);
         clear += "\0338";
         if (root->enqueueControlSequence(clear)) {
-            root->invalidateCommittedRect(m_lastSixelRect);
+            root->invalidateCommittedRect(m_lastSixelRect.adjusted(0, 0, 1, 1));
         }
     }
     m_lastSixelRect = QRect();
@@ -996,8 +1113,26 @@ void Image::paintSixel(TextGridBuffer& buffer, int absX, int absY, const ClipRec
     const int originX = placementRect.x();
     const int originY = placementRect.y();
 
-    // Reserve the cells so the diff clears whatever was there and nothing else
-    // paints into the image area. The sixel is drawn on top, after the diff.
+    // Capture each cell's underlying background before reserving the cells, so
+    // translucent/transparent sixel images composite onto the parent surface
+    // (and terminals that ignore Sixel P2=1 transparency show that surface
+    // rather than solid black).
+    const Color defaultBg = root->capabilities().defaultBackgroundColor;
+    const uint32_t defaultBgRgb =
+        (defaultBg.isValid() && !defaultBg.isDefault() && !defaultBg.isTransparent())
+            ? (0xFF000000u | (defaultBg.toRgb().argb32() & 0x00FFFFFFu))
+            : 0u;
+    std::vector<uint32_t> compositeBgs(static_cast<size_t>(cols) * static_cast<size_t>(rows),
+                                       defaultBgRgb);
+    quint64 bgHash = 14695981039346656037ULL;
+    auto hashU32 = [&](uint32_t v) {
+        bgHash ^= v;
+        bgHash *= 1099511628211ULL;
+    };
+
+    // Reserve the cells so the diff clears any previous glyphs in the image
+    // area while preserving target->bgColor (avoiding a default-background
+    // flash before the sixel paints). The sixel is drawn on top after the diff.
     bool anyVisibleCell = false;
     for (int r = 0; r < rows; ++r) {
         for (int c = 0; c < cols; ++c) {
@@ -1007,23 +1142,34 @@ void Image::paintSixel(TextGridBuffer& buffer, int absX, int absY, const ClipRec
             Cell* target = buffer.tryCellAt(x, y);
             if (!target) continue;
             anyVisibleCell = true;
+            const size_t cellIdx =
+                static_cast<size_t>(r) * static_cast<size_t>(cols) + static_cast<size_t>(c);
+            const uint32_t rawBg = cellBackgroundRgb(target->bgColor);
+            const uint32_t compBg = rawBg != 0u ? rawBg : defaultBgRgb;
+            compositeBgs[cellIdx] = compBg;
+            hashU32(rawBg);
+            hashU32(compBg);
             target->setCharacter(" ");
             target->displayWidth = 1;
             target->continuation = false;
             target->fgColor = 0x00000000u;
-            target->bgColor = 0x00000000u;
         }
     }
     if (!anyVisibleCell) return;
 
     const int pixelW = (std::min)(4096, cols * cw);
-    const int pixelH = (std::min)(4096, rows * ch);
+    const int maxH = (std::min)(4096, rows * ch);
+    // If the placement touches the bottom row of the viewport, align height
+    // down to a 6-pixel sixel band multiple so the final band never triggers
+    // terminal scrolling.
+    const bool atViewportBottom = (originY + rows >= buffer.height());
+    const int pixelH = (atViewportBottom && maxH >= 6) ? ((maxH / 6) * 6) : maxH;
     if (pixelW <= 0 || pixelH <= 0) return;
 
-    // Re-emit when the source, placement, pixel size, filtering, viewport,
-    // frame continuity, or output session changed. Skipping a frame (mode
-    // switch, hidden ancestor) or starting a new session means the sixel on
-    // screen was overwritten or cleared and must be re-sent.
+    // Re-emit when the source, placement, pixel size, underlying background,
+    // filtering, viewport, frame continuity, or output session changed.
+    // Skipping a frame (mode switch, hidden ancestor) or starting a new session
+    // means the sixel on screen was overwritten or cleared and must be re-sent.
     const QSize pixelSize(pixelW, pixelH);
     const QSize viewportSize(buffer.width(), buffer.height());
     const quint64 session = root->outputSessionGeneration();
@@ -1036,7 +1182,8 @@ void Image::paintSixel(TextGridBuffer& buffer, int absX, int absY, const ClipRec
     const qint64 key = source.cacheKey();
     if (consecutiveFrame && key == m_lastSixelKey && placementRect == m_lastSixelRect &&
         pixelSize == m_lastSixelPixels && viewportSize == m_lastSixelViewport &&
-        m_smooth == m_lastSixelSmooth && session == m_lastSixelSession) {
+        bgHash == m_lastSixelBgHash && m_smooth == m_lastSixelSmooth &&
+        session == m_lastSixelSession) {
         m_paintedSixelThisFrame = true;
         return;
     }
@@ -1049,26 +1196,45 @@ void Image::paintSixel(TextGridBuffer& buffer, int absX, int absY, const ClipRec
 
     QImage scaled = source.scaled(pixelSize, Qt::IgnoreAspectRatio,
                                   m_smooth ? Qt::SmoothTransformation : Qt::FastTransformation);
+    if (scaled.format() != QImage::Format_ARGB32)
+        scaled = scaled.convertToFormat(QImage::Format_ARGB32);
+    bool allOpaque = true;
+    for (int py = 0; py < pixelH; ++py) {
+        auto* line = reinterpret_cast<QRgb*>(scaled.scanLine(py));
+        const int cellRow = (std::min)(rows - 1, py * rows / pixelH);
+        const size_t rowBase = static_cast<size_t>(cellRow) * static_cast<size_t>(cols);
+        for (int px = 0; px < pixelW; ++px) {
+            const QRgb pxVal = line[px];
+            if (qAlpha(pxVal) == 255) continue;
+            const int cellCol = (std::min)(cols - 1, px * cols / pixelW);
+            const uint32_t outPx =
+                compositeOverSixel(pxVal, compositeBgs[rowBase + static_cast<size_t>(cellCol)]);
+            line[px] = outPx;
+            if (qAlpha(outPx) < 128) allOpaque = false;
+        }
+    }
     const QByteArray sixel = graphics::sixelEncode(scaled);
     if (sixel.isEmpty()) return;
 
     m_lastSixelKey = key;
     m_lastSixelPixels = pixelSize;
     m_lastSixelViewport = viewportSize;
+    m_lastSixelBgHash = bgHash;
     m_lastSixelSmooth = m_smooth;
     m_lastSixelSession = session;
 
-    // Clear the placement rectangle first. Sixel with P2=1 leaves unset pixels
-    // untouched, so without an explicit clear the previous frame's opaque
-    // pixels accumulate under the new one. An earlier placement at a different
-    // geometry was already erased above before the cell diff.
+    // Only blank the placement rectangle before the sixel when the frame has
+    // unset transparent pixels (P2=1 leaves previous pixels behind unset ones).
+    // Fully opaque frames overwrite every pixel in place without an
+    // intermediate blank erase, avoiding frame-to-frame flicker during animation.
     QByteArray positioned = "\033[0m\0337"; // default SGR, save cursor
-    appendSixelBlankRect(positioned, placementRect);
+    if (!allOpaque) appendSixelBlankRect(positioned, placementRect);
     const int origRowCoord = (std::max)(1, originY + 1);
     const int origColCoord = (std::max)(1, originX + 1);
     positioned += "\033[" + QByteArray::number(origRowCoord) + ';' +
                   QByteArray::number(origColCoord) + 'H'; // move to the image origin
     positioned += sixel;
+    appendSixelEdgeRestore(positioned, buffer, placementRect, root->capabilities().colorDepth);
     positioned += "\0338"; // restore cursor
     root->enqueuePostControlSequence(positioned);
     m_lastSixelRect = placementRect;
