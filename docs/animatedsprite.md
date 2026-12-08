@@ -91,4 +91,6 @@ them from a state machine or plain bindings.
 
 ### Demo Preview
 
-![AnimatedSprite recorded demo](assets/casts/animated_sprite.gif)
+![QmlTui.Image Example](assets/casts/hello_image.gif)
+
+See [`examples/hello_image/`](../examples/hello_image/) (`./build/examples/hello_image/image_hello`, tab `2 AnimatedSprite`) for a runnable example.

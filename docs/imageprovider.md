@@ -73,7 +73,11 @@ a finished response whose `image()` is null (its `errorString()` is logged).
 `QThread`.
 
 Each change of `source` asks the provider again, so a counter in the query
-drives a live picture. `examples/live_image` is a complete
+drives a live picture. [`examples/live_image/`](../examples/live_image/) is a complete
 application doing exactly this. For a picture the C++ side owns outright, assign
 `Image::setImage()` (the `image` property) instead; it needs no URL and no
 registry.
+
+### Demo Preview
+
+![Live Image AsyncImageProvider demo](assets/casts/live_image.gif)

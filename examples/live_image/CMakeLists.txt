@@ -66,6 +66,18 @@ if(BUILD_TESTING AND TARGET QmlTui::Runner)
         COLUMNS 240
         ROWS 72
     )
+    if(QMLTUI_RECORD_DIR)
+        qmltui_add_scenario(
+            NAME live_image_demo
+            TARGET qmltui_live_image_demo
+            SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/demo.js"
+            COLUMNS 96
+            ROWS 24
+            CLOCK REAL
+            RECORD live_image.cast
+            LABELS Demo
+        )
+    endif()
 endif()
 
 if(QMLTUI_IMAGE_BUILD_TESTS)

@@ -1,0 +1,10 @@
+{
+  "title": "QmlTui.Image",
+  "collapsed": true,
+  "items": [
+    { "text": "Overview", "link": "/" },
+    { "text": "Image", "link": "/image" },
+    { "text": "AnimatedSprite", "link": "/animatedsprite" },
+    { "text": "ImageProvider (C++)", "link": "/imageprovider" }
+  ]
+}

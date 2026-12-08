@@ -124,7 +124,7 @@ shows the background behind the image and never a stale foreground colour.
 a faint pixel over a dark background is a dim character, or no dot at all.
 
 Blending needs a known background. The cell holds one whenever a
-[Terminal](terminal.md) `color`, a [Rectangle](rectangle.md), or another item
+[Terminal](https://github.com/qmltui/qmltui/blob/main/docs/qml-types/terminal.md) `color`, a [Rectangle](https://github.com/qmltui/qmltui/blob/main/docs/qml-types/rectangle.md), or another item
 painted there first. ANSI palette colours such as `"ansi:blue"` blend through their
 xterm default RGB. When the cell still has the terminal's default background,
 its real colour is unknown, so pixels at least half opaque are drawn unblended
@@ -184,6 +184,6 @@ Image {
 
 ### Demo Preview
 
-![Image recorded demo](assets/casts/image.gif)
+![QmlTui.Image Example](assets/casts/hello_image.gif)
 
-See [`examples/live_image/`](../examples/live_image/) for a full runnable example (`./build/examples/live_image/qmltui_live_image_demo`).
+See [`examples/hello_image/`](../examples/hello_image/) (`./build/examples/hello_image/image_hello`) for a runnable `Image` + `AnimatedSprite` demo, and [`examples/live_image/`](../examples/live_image/) (`./build/examples/live_image/qmltui_live_image_demo`) for C++ `AsyncImageProvider` streaming.

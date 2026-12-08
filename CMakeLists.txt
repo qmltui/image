@@ -334,6 +334,7 @@ if(QMLTUI_IMAGE_BUILD_TESTS)
 endif()
 
 if(QMLTUI_IMAGE_BUILD_EXAMPLES)
+    add_subdirectory(examples/hello_image)
     if(TARGET QmlTui::Controls)
         add_subdirectory(examples/live_image)
     else()
